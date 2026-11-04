@@ -1,0 +1,7 @@
+# Build output (rebuild with build.bat)
+*.exe
+!ClaudeUsageTray.exe
+*.res
+*.o
+*.obj
+app.ico
