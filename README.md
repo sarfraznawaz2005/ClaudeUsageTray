@@ -20,7 +20,20 @@ The icon is a gauge. Its ring fills to your highest usage (5-hour or weekly):
 | 80% or more| red        |
 | no data    | gray       |
 
-Right-click the icon for **Refresh now**, **Settings…** and **Exit**.
+Click the icon for **Recent sessions**, **Refresh now**, **Settings…** and **Exit**.
+
+## Recent sessions
+
+This menu shows the 12 projects you used last in Claude Code. Each project has a submenu:
+
+- **New chat**: start a new chat in that folder
+- its 3 newest chats: click one to resume it
+
+Chats open in Windows Terminal, or in a plain console if Windows Terminal is not installed.
+
+> **Warning:** chats start with `--dangerously-skip-permissions`. Claude does not ask before it runs commands or changes files.
+
+The menu does not show chats that other apps made with the Claude SDK, chats with no messages, and projects whose folder is gone.
 
 ## Requirements
 
@@ -56,6 +69,7 @@ The reset countdowns update every minute without a network call.
 | 5-hour and weekly usage | `GET https://api.anthropic.com/api/oauth/usage` |
 | Model   | `model` in `~/.claude/settings.json`. Aliases like `opus` are changed to the full name (for example `Opus 5.5`) from the `"model"` field in your newest Claude Code session logs. |
 | Version | `claude --version` |
+| Recent sessions | Folder, title and file time of the session logs in `~/.claude/projects` |
 
 `CLAUDE_CONFIG_DIR` is supported in place of `~/.claude`.
 
@@ -65,6 +79,7 @@ The reset countdowns update every minute without a network call.
 - It sends the token **only** to `api.anthropic.com`, over HTTPS, with normal certificate checks.
 - It never writes, logs, or shows the token. It wipes the token from memory after each request.
 - It never refreshes or changes your login. If the token expires, open Claude Code once.
+- It reads your session logs only on this computer, to find folders, titles and the model name.
 - It sends no data anywhere else.
 
 ## Limits

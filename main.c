@@ -37,6 +37,11 @@
 #include <string.h>
 #include <wchar.h>
 #include <time.h>
+#ifdef CLI_TEST
+#include <assert.h>
+#include <fcntl.h>
+#include <io.h>
+#endif
 #include "icon_render.h"
 
 #ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
@@ -52,6 +57,7 @@
 #define ID_REFRESH        1001
 #define ID_SETTINGS       1002
 #define ID_EXIT           1003
+#define ID_SESSION_FIRST  3000 /* + project * SESSION_SLOTS + slot */
 #define IDC_INTERVAL      2001
 #define IDC_STARTUP       2002
 #define IDI_APP           101
@@ -220,7 +226,12 @@ static int json_str(const char *p, const char *e, char *out, size_t cap)
     p++;
     while (p < e && *p != '"') {
         char c = *p++;
-        if (c == '\\' && p < e) c = *p++; /* simple unescape; \uXXXX not decoded */
+        if (c == '\\' && p < e) { /* simple unescape; \uXXXX not decoded */
+            c = *p++;
+            if (c == 'n') c = '\n';
+            else if (c == 'r') c = '\r';
+            else if (c == 't') c = '\t';
+        }
         if (n + 1 >= cap) return 0;
         out[n++] = c;
     }
@@ -316,8 +327,8 @@ static int format_model_id(const char *id, wchar_t *out, size_t cap)
     return 1;
 }
 
-/* Reads up to the last `max` bytes of a file. */
-static char *read_tail(const wchar_t *path, DWORD max, DWORD *len_out)
+/* Reads up to `max` bytes from the start (from_end = 0) or the end of a file. */
+static char *read_part(const wchar_t *path, int from_end, DWORD max, DWORD *len_out)
 {
     HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_EXISTING, 0, NULL);
@@ -327,7 +338,7 @@ static char *read_tail(const wchar_t *path, DWORD max, DWORD *len_out)
     if (h == INVALID_HANDLE_VALUE) return NULL;
     if (!GetFileSizeEx(h, &sz)) { CloseHandle(h); return NULL; }
     want = sz.QuadPart > max ? max : (DWORD)sz.QuadPart;
-    pos.QuadPart = sz.QuadPart - want;
+    pos.QuadPart = from_end ? sz.QuadPart - want : 0;
     buf = malloc(want + 1);
     if (!buf || !SetFilePointerEx(h, pos, NULL, FILE_BEGIN) || !ReadFile(h, buf, want, &got, NULL)) {
         free(buf); CloseHandle(h); return NULL;
@@ -385,7 +396,7 @@ static int find_used_model(const char *family, char *out, size_t cap)
     snprintf(needle, sizeof needle, "\"model\":\"claude-%s", family);
     for (i = 0; i < count && !found; i++) {
         DWORD len = 0;
-        char *buf = read_tail(paths[i], 512 * 1024, &len), *p, *last = NULL;
+        char *buf = read_part(paths[i], 1, 512 * 1024, &len), *p, *last = NULL;
         if (!buf) continue;
         for (p = buf; (p = strstr(p, needle)) != NULL; p++) last = p;
         if (last) {
@@ -434,9 +445,23 @@ static void get_default_model(wchar_t *out, size_t cap)
     else wfmt(out, cap, L"default");
 }
 
+/* Command that starts Claude Code: quoted exe path, or via cmd.exe for an npm install (claude.cmd). */
+static void claude_command(wchar_t *out, size_t cap, const wchar_t *cmd_switch, const wchar_t *args)
+{
+    wchar_t exe[MAX_PATH] = L"", home[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH);
+    if (n > 0 && n < MAX_PATH - 32) {
+        wfmt(exe, MAX_PATH, L"%ls\\.local\\bin\\claude.exe", home);
+        if (GetFileAttributesW(exe) == INVALID_FILE_ATTRIBUTES) exe[0] = 0;
+    }
+    if (!exe[0] && !SearchPathW(NULL, L"claude.exe", NULL, MAX_PATH, exe, NULL)) exe[0] = 0;
+    if (exe[0]) wfmt(out, cap, L"\"%ls\" %ls", exe, args);
+    else        wfmt(out, cap, L"cmd.exe /d %ls claude %ls", cmd_switch, args);
+}
+
 static void get_claude_version(wchar_t *out, size_t cap)
 {
-    wchar_t exe[MAX_PATH] = L"", home[MAX_PATH], cmd[MAX_PATH + 64];
+    wchar_t cmd[MAX_PATH + 64];
     SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
@@ -444,18 +469,10 @@ static void get_claude_version(wchar_t *out, size_t cap)
     char buf[256], *s, *t;
     DWORD total = 0, got, avail;
     BOOL ok;
-    DWORD n;
 
     wfmt(out, cap, L"unknown");
 
-    n = GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH);
-    if (n > 0 && n < MAX_PATH - 32) {
-        wfmt(exe, MAX_PATH, L"%ls\\.local\\bin\\claude.exe", home);
-        if (GetFileAttributesW(exe) == INVALID_FILE_ATTRIBUTES) exe[0] = 0;
-    }
-    if (!exe[0] && !SearchPathW(NULL, L"claude.exe", NULL, MAX_PATH, exe, NULL)) exe[0] = 0;
-    if (exe[0]) wfmt(cmd, ARRAYSIZE(cmd), L"\"%ls\" --version", exe);
-    else        wfmt(cmd, ARRAYSIZE(cmd), L"cmd.exe /d /c claude --version"); /* npm install (claude.cmd) */
+    claude_command(cmd, ARRAYSIZE(cmd), L"/c", L"--version");
 
     if (!CreatePipe(&rd, &wr, &sa, 0)) return;
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
@@ -618,6 +635,204 @@ static void do_fetch(Usage *u)
     if (!u->has5h && !u->has7d) { wfmt(u->error, ARRAYSIZE(u->error), L"Unexpected reply from server."); return; }
     u->fetched_at = (long long)time(NULL);
     u->ok = 1;
+}
+
+/* ------------------------------------------------------ recent sessions */
+
+#define MAX_PROJECTS     12
+#define MAX_SESSIONS     3
+#define SESSION_SLOTS    (MAX_SESSIONS + 1) /* last slot = new chat */
+
+typedef struct {
+    wchar_t dir[MAX_PATH]; /* folder name in <claude dir>\projects */
+    wchar_t cwd[MAX_PATH];
+    int     count;
+    struct { wchar_t id[64], title[64]; } sessions[MAX_SESSIONS];
+} Project;
+
+typedef struct { FILETIME time; wchar_t dir[MAX_PATH], file[64]; } SessionLog;
+
+static Project g_projects[MAX_PROJECTS]; /* filled each time the menu opens */
+static int     g_project_count;
+
+/* Logs of SDK runs (made by other apps). They can be hundreds, so each is opened only once. */
+static wchar_t (*g_sdk_logs)[64];
+static int     g_sdk_count;
+
+static int is_sdk_log(const wchar_t *file)
+{
+    int i;
+    for (i = 0; i < g_sdk_count; i++) if (wcscmp(g_sdk_logs[i], file) == 0) return 1;
+    return 0;
+}
+
+static void add_sdk_log(const wchar_t *file)
+{
+    void *more = realloc(g_sdk_logs, (size_t)(g_sdk_count + 1) * sizeof *g_sdk_logs);
+    if (!more) return;
+    g_sdk_logs = more;
+    wcscpy(g_sdk_logs[g_sdk_count++], file);
+}
+
+static int newest_first(const void *a, const void *b)
+{
+    return CompareFileTime(&((const SessionLog *)b)->time, &((const SessionLog *)a)->time);
+}
+
+/* "<uuid>.jsonl" -> "<uuid>". Strict, because the ID goes into a command line. */
+static int session_id(const wchar_t *file, wchar_t *out, size_t cap)
+{
+    size_t n = wcsspn(file, L"0123456789abcdefABCDEF-");
+    if (n == 0 || n >= cap || _wcsicmp(file + n, L".jsonl") != 0) return 0;
+    wmemcpy(out, file, n);
+    out[n] = 0;
+    return 1;
+}
+
+static SessionLog *list_session_logs(const wchar_t *base, int *count)
+{
+    wchar_t pat[MAX_PATH], id[64];
+    WIN32_FIND_DATAW d, f;
+    HANDLE hd, hf;
+    SessionLog *logs = NULL;
+    int n = 0, cap = 0;
+
+    *count = 0;
+    wfmt(pat, MAX_PATH, L"%ls\\*", base);
+    hd = FindFirstFileW(pat, &d);
+    if (hd == INVALID_HANDLE_VALUE) return NULL;
+    do {
+        if (!(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || d.cFileName[0] == L'.') continue;
+        wfmt(pat, MAX_PATH, L"%ls\\%ls\\*.jsonl", base, d.cFileName);
+        hf = FindFirstFileW(pat, &f);
+        if (hf == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (!session_id(f.cFileName, id, ARRAYSIZE(id)) || wcslen(f.cFileName) >= ARRAYSIZE(logs->file)) continue;
+            if (n == cap) {
+                SessionLog *more = realloc(logs, (size_t)(cap + 256) * sizeof *logs);
+                if (!more) break;
+                logs = more;
+                cap += 256;
+            }
+            logs[n].time = f.ftLastWriteTime;
+            wcscpy(logs[n].dir, d.cFileName);
+            wcscpy(logs[n].file, f.cFileName);
+            n++;
+        } while (FindNextFileW(hf, &f));
+        FindClose(hf);
+    } while (FindNextFileW(hd, &d));
+    FindClose(hd);
+    if (n) qsort(logs, (size_t)n, sizeof *logs, newest_first);
+    *count = n;
+    return logs;
+}
+
+/* Folder the chat started in. Fails for SDK runs and deleted folders. */
+static int session_cwd(const wchar_t *path, const wchar_t *file, wchar_t *out, size_t cap)
+{
+    char cwd[MAX_PATH * 3];
+    DWORD len = 0, attr;
+    char *buf = read_part(path, 0, 64 * 1024, &len), *p;
+    int ok = 0;
+    if (!buf) return 0;
+    p = strstr(buf, "\"cwd\":\"");
+    if (strstr(buf, "\"entrypoint\":\"sdk-")) add_sdk_log(file);
+    else if (p && json_str(p + 6, buf + len, cwd, sizeof cwd)) {
+        utf8_to_wide(cwd, out, cap);
+        attr = GetFileAttributesW(out);
+        ok = out[0] && attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
+    }
+    free(buf);
+    return ok;
+}
+
+/* Name set by the user, else Claude's own title, else the last prompt. Fails for a chat with no messages. */
+static int session_title(const wchar_t *path, wchar_t *out, size_t cap)
+{
+    static const char *const keys[] = { "\"customTitle\":\"", "\"aiTitle\":\"", "\"lastPrompt\":\"" };
+    char text[256] = ""; /* zeroed: json_str leaves a cut-off copy when the text is too long */
+    wchar_t wide[256];
+    DWORD len = 0;
+    char *buf = read_part(path, 1, 256 * 1024, &len), *p, *last;
+    size_t i;
+
+    for (i = 0; buf && i < ARRAYSIZE(keys) && !text[0]; i++) {
+        last = NULL;
+        for (p = buf; (p = strstr(p, keys[i])) != NULL; p++) last = p;
+        if (last) json_str(last + strlen(keys[i]) - 1, buf + len, text, sizeof text);
+    }
+    i = text[0] || (buf && strstr(buf, "\"type\":\"user\""));
+    free(buf);
+    if (!i) return 0;
+    utf8_to_wide(text[0] ? text : "Untitled chat", wide, ARRAYSIZE(wide));
+    for (i = 0; wide[i]; i++) if (wide[i] < L' ') wide[i] = L' ';
+    if (i >= cap) {
+        i = cap - 2;
+        if (IS_HIGH_SURROGATE(wide[i - 1])) i--;
+        wcscpy(wide + i, L"…");
+    }
+    wcscpy(out, wide);
+    return 1;
+}
+
+static void load_projects(void)
+{
+    wchar_t base[MAX_PATH], path[MAX_PATH], cwd[MAX_PATH], title[64];
+    SessionLog *logs;
+    int n, i, k;
+
+    g_project_count = 0;
+    if (!claude_dir(base, MAX_PATH) || wcslen(base) + 12 >= MAX_PATH) return;
+    wcscat(base, L"\\projects");
+    logs = list_session_logs(base, &n);
+    for (i = 0; i < n; i++) {
+        Project *p;
+        for (k = 0; k < g_project_count && wcscmp(g_projects[k].dir, logs[i].dir) != 0; k++) ;
+        if (k == MAX_PROJECTS || (k < g_project_count && g_projects[k].count == MAX_SESSIONS)) continue;
+        wfmt(path, MAX_PATH, L"%ls\\%ls\\%ls", base, logs[i].dir, logs[i].file);
+        if (is_sdk_log(logs[i].file) || !session_cwd(path, logs[i].file, cwd, MAX_PATH) ||
+            !session_title(path, title, ARRAYSIZE(title))) continue;
+        p = &g_projects[k];
+        if (k == g_project_count) {
+            g_project_count++;
+            p->count = 0;
+            wcscpy(p->dir, logs[i].dir);
+            wcscpy(p->cwd, cwd);
+        }
+        session_id(logs[i].file, p->sessions[p->count].id, ARRAYSIZE(p->sessions[0].id));
+        wcscpy(p->sessions[p->count].title, title);
+        p->count++;
+    }
+    free(logs);
+}
+
+/* "D:\Dev\Youtube\Vocab" -> "Youtube\Vocab"; short paths stay whole. */
+static const wchar_t *project_label(const wchar_t *cwd)
+{
+    const wchar_t *p = cwd + wcslen(cwd);
+    int seps = 0;
+    while (p > cwd) if (*--p == L'\\' && ++seps == 2) return p + 1;
+    return cwd;
+}
+
+/* Opens Claude Code in Windows Terminal, or in a plain console if wt.exe is missing. id NULL = new chat. */
+static int launch_claude(const wchar_t *cwd, const wchar_t *id)
+{
+    wchar_t args[128], claude[MAX_PATH + 160], cmd[MAX_PATH + 192];
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+
+    wfmt(args, ARRAYSIZE(args), L"%ls%ls --dangerously-skip-permissions", id ? L"--resume " : L"", id ? id : L"");
+    claude_command(claude, ARRAYSIZE(claude), L"/k", args);
+    /* "-d ." = our lpCurrentDirectory, so the folder name never needs quoting */
+    wfmt(cmd, ARRAYSIZE(cmd), L"wt.exe -d . %ls", claude);
+    ZeroMemory(&si, sizeof si);
+    si.cb = sizeof si;
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, cwd, &si, &pi) &&
+        !CreateProcessW(NULL, claude, NULL, NULL, FALSE, CREATE_NEW_CONSOLE, NULL, cwd, &si, &pi)) return 0;
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return 1;
 }
 
 #ifndef CLI_TEST
@@ -813,11 +1028,51 @@ static void restart_poll_timer(void)
 
 /* ------------------------------------------------------------------ menu */
 
-static void show_menu(void)
+/* AppendMenu, but "&" in the text is shown and not used as a shortcut-key mark. */
+static void append_text(HMENU m, UINT flags, UINT_PTR id, const wchar_t *text)
+{
+    wchar_t b[MAX_PATH * 2];
+    size_t n = 0;
+    for (; *text && n + 2 < ARRAYSIZE(b); text++) {
+        if (*text == L'&') b[n++] = L'&';
+        b[n++] = *text;
+    }
+    b[n] = 0;
+    AppendMenuW(m, flags, id, b);
+}
+
+static HMENU sessions_menu(void)
 {
     HMENU m = CreatePopupMenu();
+    int i, k;
+    load_projects();
+    for (i = 0; i < g_project_count; i++) {
+        const Project *p = &g_projects[i];
+        HMENU sub = CreatePopupMenu();
+        UINT_PTR id = ID_SESSION_FIRST + (UINT_PTR)i * SESSION_SLOTS;
+        AppendMenuW(sub, MF_STRING, id + MAX_SESSIONS, L"New chat");
+        AppendMenuW(sub, MF_SEPARATOR, 0, NULL);
+        for (k = 0; k < p->count; k++) append_text(sub, MF_STRING, id + (UINT_PTR)k, p->sessions[k].title);
+        append_text(m, MF_POPUP, (UINT_PTR)sub, project_label(p->cwd));
+    }
+    return m;
+}
+
+static void open_session(int index)
+{
+    const Project *p = &g_projects[index / SESSION_SLOTS];
+    int slot = index % SESSION_SLOTS;
+    if (!launch_claude(p->cwd, slot < MAX_SESSIONS ? p->sessions[slot].id : NULL))
+        MessageBoxW(NULL, L"Could not start Claude Code.", APP_NAME, MB_ICONWARNING);
+}
+
+static void show_menu(void)
+{
+    HMENU m = CreatePopupMenu(), recent = sessions_menu();
     POINT pt;
 
+    AppendMenuW(m, MF_POPUP | (g_project_count ? 0 : MF_GRAYED), (UINT_PTR)recent, L"Recent sessions");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING | (g_fetching ? MF_GRAYED : 0), ID_REFRESH, L"Refresh now");
     AppendMenuW(m, MF_STRING, ID_SETTINGS, L"Settings…");
     AppendMenuW(m, MF_STRING, ID_EXIT, L"Exit");
@@ -969,6 +1224,9 @@ static LRESULT CALLBACK main_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         case ID_REFRESH:  start_fetch(); break;
         case ID_SETTINGS: open_settings(); break;
         case ID_EXIT:     DestroyWindow(h); break;
+        default:
+            if (LOWORD(wp) >= ID_SESSION_FIRST && LOWORD(wp) < ID_SESSION_FIRST + g_project_count * SESSION_SLOTS)
+                open_session(LOWORD(wp) - ID_SESSION_FIRST);
         }
         return 0;
     case WM_FETCH_DONE:
@@ -1034,6 +1292,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
 
     tray_add();
     start_fetch();
+    load_projects(); /* the first scan is the slow one; do it now, not at the first click */
     restart_poll_timer();
     SetTimer(g_hwnd, TIMER_TICK, TICK_MS, NULL);
 
@@ -1046,12 +1305,36 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
     return 0;
 }
 
-#else /* CLI_TEST: console build that runs one fetch and prints the result (never the token). */
+#else /* CLI_TEST: console build that runs one fetch and prints the result (never the token).
+       * With the argument "sessions" it checks and prints the recent sessions instead. */
 
-int main(void)
+static int test_sessions(void)
+{
+    wchar_t id[64];
+    int i, k;
+    assert(session_id(L"12ab-34CD.jsonl", id, 64) && wcscmp(id, L"12ab-34CD") == 0);
+    assert(!session_id(L"agent-12.jsonl", id, 64) && !session_id(L"1 & calc.jsonl", id, 64));
+    assert(wcscmp(project_label(L"D:\\Dev\\Youtube\\Vocab"), L"Youtube\\Vocab") == 0);
+    assert(wcscmp(project_label(L"D:\\Dev"), L"D:\\Dev") == 0 && wcscmp(project_label(L"D:\\"), L"D:\\") == 0);
+    _setmode(_fileno(stdout), _O_U8TEXT);
+    for (i = 0; i < 2; i++) { /* the second scan must be fast */
+        ULONGLONG t = GetTickCount64();
+        load_projects();
+        wprintf(L"scan %d: %d ms\n", i + 1, (int)(GetTickCount64() - t));
+    }
+    for (i = 0; i < g_project_count; i++) {
+        wprintf(L"%ls  [%ls]\n", project_label(g_projects[i].cwd), g_projects[i].cwd);
+        for (k = 0; k < g_projects[i].count; k++)
+            wprintf(L"    %ls  (%ls)\n", g_projects[i].sessions[k].title, g_projects[i].sessions[k].id);
+    }
+    return 0;
+}
+
+int main(int argc, char **argv)
 {
     Usage u;
     wchar_t a[32], b[32];
+    if (argc > 1 && strcmp(argv[1], "sessions") == 0) return test_sessions();
     ZeroMemory(&u, sizeof u);
     do_fetch(&u);
     fmt_left(u.reset5h, a, ARRAYSIZE(a));
