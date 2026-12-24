@@ -48,9 +48,14 @@
 #define WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY 4
 #endif
 
+#ifndef MN_SIZEWINDOW
+#define MN_SIZEWINDOW 0x01E2 /* undocumented: a menu window fits itself to its items */
+#endif
+
 #define APP_NAME          L"Claude Usage Tray"
 #define WM_TRAY           (WM_APP + 1)
 #define WM_FETCH_DONE     (WM_APP + 2)
+#define WM_SCAN_DONE      (WM_APP + 3)
 #define TIMER_POLL        1
 #define TIMER_TICK        2
 #define TICK_MS           60000 /* redraw countdowns every minute (no network) */
@@ -652,10 +657,9 @@ typedef struct {
 
 typedef struct { FILETIME time; wchar_t dir[MAX_PATH], file[64]; } SessionLog;
 
-static Project g_projects[MAX_PROJECTS]; /* filled each time the menu opens */
-static int     g_project_count;
+typedef struct { int count; Project items[MAX_PROJECTS]; } ProjectList;
 
-/* Logs of SDK runs (made by other apps). They can be hundreds, so each is opened only once. */
+/* Logs of SDK runs (made by other apps). They can be hundreds, so each is opened only once. Used only by the scan. */
 static wchar_t (*g_sdk_logs)[64];
 static int     g_sdk_count;
 
@@ -775,26 +779,26 @@ static int session_title(const wchar_t *path, wchar_t *out, size_t cap)
     return 1;
 }
 
-static void load_projects(void)
+static void load_projects(ProjectList *list)
 {
     wchar_t base[MAX_PATH], path[MAX_PATH], cwd[MAX_PATH], title[64];
     SessionLog *logs;
     int n, i, k;
 
-    g_project_count = 0;
+    list->count = 0;
     if (!claude_dir(base, MAX_PATH) || wcslen(base) + 12 >= MAX_PATH) return;
     wcscat(base, L"\\projects");
     logs = list_session_logs(base, &n);
     for (i = 0; i < n; i++) {
         Project *p;
-        for (k = 0; k < g_project_count && wcscmp(g_projects[k].dir, logs[i].dir) != 0; k++) ;
-        if (k == MAX_PROJECTS || (k < g_project_count && g_projects[k].count == MAX_SESSIONS)) continue;
+        for (k = 0; k < list->count && wcscmp(list->items[k].dir, logs[i].dir) != 0; k++) ;
+        if (k == MAX_PROJECTS || (k < list->count && list->items[k].count == MAX_SESSIONS)) continue;
         wfmt(path, MAX_PATH, L"%ls\\%ls\\%ls", base, logs[i].dir, logs[i].file);
         if (is_sdk_log(logs[i].file) || !session_cwd(path, logs[i].file, cwd, MAX_PATH) ||
             !session_title(path, title, ARRAYSIZE(title))) continue;
-        p = &g_projects[k];
-        if (k == g_project_count) {
-            g_project_count++;
+        p = &list->items[k];
+        if (k == list->count) {
+            list->count++;
             p->count = 0;
             wcscpy(p->dir, logs[i].dir);
             wcscpy(p->cwd, cwd);
@@ -1041,13 +1045,34 @@ static void append_text(HMENU m, UINT flags, UINT_PTR id, const wchar_t *text)
     AppendMenuW(m, flags, id, b);
 }
 
-static HMENU sessions_menu(void)
+static ProjectList *g_projects;    /* what the menu shows; NULL = nothing loaded */
+static HMENU        g_recent_menu; /* "Recent sessions" submenu while the menu is open */
+static int          g_scanning;
+
+static DWORD WINAPI scan_thread(LPVOID arg)
 {
-    HMENU m = CreatePopupMenu();
+    ProjectList *list = calloc(1, sizeof *list);
+    (void)arg;
+    if (list) load_projects(list);
+    if (!PostMessageW(g_hwnd, WM_SCAN_DONE, 0, (LPARAM)list)) free(list);
+    return 0;
+}
+
+static void start_scan(void)
+{
+    HANDLE t;
+    if (g_scanning) return;
+    g_scanning = 1;
+    t = CreateThread(NULL, 0, scan_thread, NULL, 0, NULL);
+    if (t) CloseHandle(t);
+    else PostMessageW(g_hwnd, WM_SCAN_DONE, 0, 0);
+}
+
+static void fill_sessions_menu(HMENU m)
+{
     int i, k;
-    load_projects();
-    for (i = 0; i < g_project_count; i++) {
-        const Project *p = &g_projects[i];
+    for (i = 0; g_projects && i < g_projects->count; i++) {
+        const Project *p = &g_projects->items[i];
         HMENU sub = CreatePopupMenu();
         UINT_PTR id = ID_SESSION_FIRST + (UINT_PTR)i * SESSION_SLOTS;
         AppendMenuW(sub, MF_STRING, id + MAX_SESSIONS, L"New chat");
@@ -1055,12 +1080,31 @@ static HMENU sessions_menu(void)
         for (k = 0; k < p->count; k++) append_text(sub, MF_STRING, id + (UINT_PTR)k, p->sessions[k].title);
         append_text(m, MF_POPUP, (UINT_PTR)sub, project_label(p->cwd));
     }
-    return m;
+    if (i == 0) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"No recent sessions");
+}
+
+/* Runs on the UI thread, also while the menu is open. */
+static void scan_done(ProjectList *list)
+{
+    HWND w = NULL;
+    g_scanning = 0;
+    free(g_projects);
+    g_projects = list;
+    if (!g_recent_menu) return;
+    DeleteMenu(g_recent_menu, 0, MF_BYPOSITION); /* "Loading sessions…" */
+    fill_sessions_menu(g_recent_menu);
+    /* If the submenu is already on screen, Windows does not resize it by itself. */
+    while ((w = FindWindowExW(NULL, w, L"#32768", NULL)) != NULL) {
+        if (GetWindowThreadProcessId(w, NULL) != GetCurrentThreadId() ||
+            (HMENU)SendMessageW(w, MN_GETHMENU, 0, 0) != g_recent_menu) continue;
+        SendMessageW(w, MN_SIZEWINDOW, 0, 0);
+        InvalidateRect(w, NULL, TRUE);
+    }
 }
 
 static void open_session(int index)
 {
-    const Project *p = &g_projects[index / SESSION_SLOTS];
+    const Project *p = &g_projects->items[index / SESSION_SLOTS];
     int slot = index % SESSION_SLOTS;
     if (!launch_claude(p->cwd, slot < MAX_SESSIONS ? p->sessions[slot].id : NULL))
         MessageBoxW(NULL, L"Could not start Claude Code.", APP_NAME, MB_ICONWARNING);
@@ -1068,10 +1112,14 @@ static void open_session(int index)
 
 static void show_menu(void)
 {
-    HMENU m = CreatePopupMenu(), recent = sessions_menu();
+    HMENU m = CreatePopupMenu();
     POINT pt;
 
-    AppendMenuW(m, MF_POPUP | (g_project_count ? 0 : MF_GRAYED), (UINT_PTR)recent, L"Recent sessions");
+    g_recent_menu = CreatePopupMenu();
+    AppendMenuW(g_recent_menu, MF_STRING | MF_GRAYED, 0, L"Loading sessions…");
+    start_scan();
+
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)g_recent_menu, L"Recent sessions");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING | (g_fetching ? MF_GRAYED : 0), ID_REFRESH, L"Refresh now");
     AppendMenuW(m, MF_STRING, ID_SETTINGS, L"Settings…");
@@ -1081,6 +1129,7 @@ static void show_menu(void)
     SetForegroundWindow(g_hwnd);
     TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, g_hwnd, NULL);
     PostMessageW(g_hwnd, WM_NULL, 0, 0);
+    g_recent_menu = NULL;
     DestroyMenu(m);
 }
 
@@ -1225,12 +1274,16 @@ static LRESULT CALLBACK main_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         case ID_SETTINGS: open_settings(); break;
         case ID_EXIT:     DestroyWindow(h); break;
         default:
-            if (LOWORD(wp) >= ID_SESSION_FIRST && LOWORD(wp) < ID_SESSION_FIRST + g_project_count * SESSION_SLOTS)
+            if (g_projects && LOWORD(wp) >= ID_SESSION_FIRST &&
+                LOWORD(wp) < ID_SESSION_FIRST + g_projects->count * SESSION_SLOTS)
                 open_session(LOWORD(wp) - ID_SESSION_FIRST);
         }
         return 0;
     case WM_FETCH_DONE:
         fetch_done((Usage *)lp);
+        return 0;
+    case WM_SCAN_DONE:
+        scan_done((ProjectList *)lp);
         return 0;
     case WM_DESTROY:
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
@@ -1292,7 +1345,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
 
     tray_add();
     start_fetch();
-    load_projects(); /* the first scan is the slow one; do it now, not at the first click */
+    start_scan(); /* the first scan is the slow one; do it now, not at the first click */
     restart_poll_timer();
     SetTimer(g_hwnd, TIMER_TICK, TICK_MS, NULL);
 
@@ -1310,6 +1363,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
 
 static int test_sessions(void)
 {
+    static ProjectList list;
     wchar_t id[64];
     int i, k;
     assert(session_id(L"12ab-34CD.jsonl", id, 64) && wcscmp(id, L"12ab-34CD") == 0);
@@ -1319,13 +1373,14 @@ static int test_sessions(void)
     _setmode(_fileno(stdout), _O_U8TEXT);
     for (i = 0; i < 2; i++) { /* the second scan must be fast */
         ULONGLONG t = GetTickCount64();
-        load_projects();
+        load_projects(&list);
         wprintf(L"scan %d: %d ms\n", i + 1, (int)(GetTickCount64() - t));
     }
-    for (i = 0; i < g_project_count; i++) {
-        wprintf(L"%ls  [%ls]\n", project_label(g_projects[i].cwd), g_projects[i].cwd);
-        for (k = 0; k < g_projects[i].count; k++)
-            wprintf(L"    %ls  (%ls)\n", g_projects[i].sessions[k].title, g_projects[i].sessions[k].id);
+    for (i = 0; i < list.count; i++) {
+        const Project *p = &list.items[i];
+        wprintf(L"%ls  [%ls]\n", project_label(p->cwd), p->cwd);
+        for (k = 0; k < p->count; k++)
+            wprintf(L"    %ls  (%ls)\n", p->sessions[k].title, p->sessions[k].id);
     }
     return 0;
 }
