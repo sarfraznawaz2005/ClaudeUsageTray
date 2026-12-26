@@ -646,7 +646,9 @@ static void do_fetch(Usage *u)
 
 #define MAX_PROJECTS     12
 #define MAX_SESSIONS     3
-#define SESSION_SLOTS    (MAX_SESSIONS + 1) /* last slot = new chat */
+#define SLOT_NEW_CHAT    MAX_SESSIONS
+#define SLOT_OPEN_FOLDER (MAX_SESSIONS + 1)
+#define SESSION_SLOTS    (MAX_SESSIONS + 2)
 
 typedef struct {
     wchar_t dir[MAX_PATH]; /* folder name in <claude dir>\projects */
@@ -731,23 +733,48 @@ static SessionLog *list_session_logs(const wchar_t *base, int *count)
     return logs;
 }
 
-/* Folder the chat started in. Fails for SDK runs and deleted folders. */
-static int session_cwd(const wchar_t *path, const wchar_t *file, wchar_t *out, size_t cap)
+/* Claude names a project folder after its path, with "-" for every character except A-Z, a-z and 0-9. */
+static int cwd_matches_dir(const wchar_t *cwd, const wchar_t *dir)
+{
+    for (; *cwd && *dir; cwd++, dir++) {
+        int plain = (*cwd >= L'0' && *cwd <= L'9') || (*cwd >= L'A' && *cwd <= L'Z') || (*cwd >= L'a' && *cwd <= L'z');
+        if (towlower(plain ? *cwd : L'-') != towlower(*dir)) return 0;
+    }
+    return !*cwd && !*dir;
+}
+
+/* Finds the first "cwd" in a log part that belongs to the project folder `dir` (NULL = any). */
+static int find_cwd(const char *buf, DWORD len, const wchar_t *dir, wchar_t *out, size_t cap)
 {
     char cwd[MAX_PATH * 3];
-    DWORD len = 0, attr;
-    char *buf = read_part(path, 0, 64 * 1024, &len), *p;
+    const char *p;
+    for (p = buf; (p = strstr(p, "\"cwd\":\"")) != NULL; p++) {
+        if (!json_str(p + 6, buf + len, cwd, sizeof cwd)) continue;
+        utf8_to_wide(cwd, out, cap);
+        if (!dir || cwd_matches_dir(out, dir)) return 1;
+    }
+    return 0;
+}
+
+/* Folder of the chat. Fails for SDK runs and deleted folders. */
+static int session_cwd(const wchar_t *path, const SessionLog *log, wchar_t *out, size_t cap)
+{
+    DWORD len = 0, tail_len = 0, attr;
+    char *buf = read_part(path, 0, 64 * 1024, &len), *tail;
     int ok = 0;
     if (!buf) return 0;
-    p = strstr(buf, "\"cwd\":\"");
-    if (strstr(buf, "\"entrypoint\":\"sdk-")) add_sdk_log(file);
-    else if (p && json_str(p + 6, buf + len, cwd, sizeof cwd)) {
-        utf8_to_wide(cwd, out, cap);
-        attr = GetFileAttributesW(out);
-        ok = out[0] && attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
+    if (strstr(buf, "\"entrypoint\":\"sdk-")) {
+        add_sdk_log(log->file);
+    } else if (!(ok = find_cwd(buf, len, log->dir, out, cap))) {
+        /* A chat moved to another project starts with its old folder. The new one is near the end. */
+        tail = read_part(path, 1, 256 * 1024, &tail_len);
+        ok = (tail && find_cwd(tail, tail_len, log->dir, out, cap)) || find_cwd(buf, len, NULL, out, cap);
+        free(tail);
     }
     free(buf);
-    return ok;
+    if (!ok) return 0;
+    attr = GetFileAttributesW(out);
+    return out[0] && attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
 }
 
 /* Name set by the user, else Claude's own title, else the last prompt. Fails for a chat with no messages. */
@@ -794,7 +821,7 @@ static void load_projects(ProjectList *list)
         for (k = 0; k < list->count && wcscmp(list->items[k].dir, logs[i].dir) != 0; k++) ;
         if (k == MAX_PROJECTS || (k < list->count && list->items[k].count == MAX_SESSIONS)) continue;
         wfmt(path, MAX_PATH, L"%ls\\%ls\\%ls", base, logs[i].dir, logs[i].file);
-        if (is_sdk_log(logs[i].file) || !session_cwd(path, logs[i].file, cwd, MAX_PATH) ||
+        if (is_sdk_log(logs[i].file) || !session_cwd(path, &logs[i], cwd, MAX_PATH) ||
             !session_title(path, title, ARRAYSIZE(title))) continue;
         p = &list->items[k];
         if (k == list->count) {
@@ -1075,7 +1102,8 @@ static void fill_sessions_menu(HMENU m)
         const Project *p = &g_projects->items[i];
         HMENU sub = CreatePopupMenu();
         UINT_PTR id = ID_SESSION_FIRST + (UINT_PTR)i * SESSION_SLOTS;
-        AppendMenuW(sub, MF_STRING, id + MAX_SESSIONS, L"New chat");
+        AppendMenuW(sub, MF_STRING, id + SLOT_OPEN_FOLDER, L"Open Folder");
+        AppendMenuW(sub, MF_STRING, id + SLOT_NEW_CHAT, L"New chat");
         AppendMenuW(sub, MF_SEPARATOR, 0, NULL);
         for (k = 0; k < p->count; k++) append_text(sub, MF_STRING, id + (UINT_PTR)k, p->sessions[k].title);
         append_text(m, MF_POPUP, (UINT_PTR)sub, project_label(p->cwd));
@@ -1106,6 +1134,11 @@ static void open_session(int index)
 {
     const Project *p = &g_projects->items[index / SESSION_SLOTS];
     int slot = index % SESSION_SLOTS;
+    if (slot == SLOT_OPEN_FOLDER) {
+        if ((INT_PTR)ShellExecuteW(NULL, L"explore", p->cwd, NULL, NULL, SW_SHOWNORMAL) <= 32)
+            MessageBoxW(NULL, L"Could not open the folder.", APP_NAME, MB_ICONWARNING);
+        return;
+    }
     if (!launch_claude(p->cwd, slot < MAX_SESSIONS ? p->sessions[slot].id : NULL))
         MessageBoxW(NULL, L"Could not start Claude Code.", APP_NAME, MB_ICONWARNING);
 }
@@ -1370,6 +1403,7 @@ static int test_sessions(void)
     assert(!session_id(L"agent-12.jsonl", id, 64) && !session_id(L"1 & calc.jsonl", id, 64));
     assert(wcscmp(project_label(L"D:\\Dev\\Youtube\\Vocab"), L"Youtube\\Vocab") == 0);
     assert(wcscmp(project_label(L"D:\\Dev"), L"D:\\Dev") == 0 && wcscmp(project_label(L"D:\\"), L"D:\\") == 0);
+    assert(cwd_matches_dir(L"D:\\My Apps\\a_b", L"D--My-Apps-a-b") && !cwd_matches_dir(L"D:\\Dev", L"D--Dev-Hey"));
     _setmode(_fileno(stdout), _O_U8TEXT);
     for (i = 0; i < 2; i++) { /* the second scan must be fast */
         ULONGLONG t = GetTickCount64();

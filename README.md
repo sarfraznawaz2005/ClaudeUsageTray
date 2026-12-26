@@ -26,6 +26,7 @@ Click the icon for **Recent sessions**, **Refresh now**, **Settings…** and **E
 
 This menu shows the 12 projects you used last in Claude Code. Each project has a submenu:
 
+- **Open Folder**: open the project folder in Explorer
 - **New chat**: start a new chat in that folder
 - its 3 newest chats: click one to resume it
 
