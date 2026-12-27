@@ -30,7 +30,7 @@ This menu shows the 12 projects you used last in Claude Code. Each project has a
 - **New chat**: start a new chat in that folder
 - its 3 newest chats: click one to resume it
 
-Chats open in Windows Terminal, or in a plain console if Windows Terminal is not installed.
+Chats open in Windows Terminal, or in a plain console if Windows Terminal is not installed. When you quit Claude, the window stays open in the project folder.
 
 > **Warning:** chats start with `--dangerously-skip-permissions`. Claude does not ask before it runs commands or changes files.
 

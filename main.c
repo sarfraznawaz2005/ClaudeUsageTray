@@ -450,8 +450,8 @@ static void get_default_model(wchar_t *out, size_t cap)
     else wfmt(out, cap, L"default");
 }
 
-/* Command that starts Claude Code: quoted exe path, or via cmd.exe for an npm install (claude.cmd). */
-static void claude_command(wchar_t *out, size_t cap, const wchar_t *cmd_switch, const wchar_t *args)
+/* Gives the quoted path of claude.exe. Returns 0 and gives "claude" for an npm install (claude.cmd needs cmd.exe). */
+static int find_claude(wchar_t *out, size_t cap)
 {
     wchar_t exe[MAX_PATH] = L"", home[MAX_PATH];
     DWORD n = GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH);
@@ -460,13 +460,14 @@ static void claude_command(wchar_t *out, size_t cap, const wchar_t *cmd_switch, 
         if (GetFileAttributesW(exe) == INVALID_FILE_ATTRIBUTES) exe[0] = 0;
     }
     if (!exe[0] && !SearchPathW(NULL, L"claude.exe", NULL, MAX_PATH, exe, NULL)) exe[0] = 0;
-    if (exe[0]) wfmt(out, cap, L"\"%ls\" %ls", exe, args);
-    else        wfmt(out, cap, L"cmd.exe /d %ls claude %ls", cmd_switch, args);
+    if (exe[0]) wfmt(out, cap, L"\"%ls\"", exe);
+    else        wfmt(out, cap, L"claude");
+    return exe[0] != 0;
 }
 
 static void get_claude_version(wchar_t *out, size_t cap)
 {
-    wchar_t cmd[MAX_PATH + 64];
+    wchar_t claude[MAX_PATH + 8], cmd[MAX_PATH + 64];
     SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
@@ -477,7 +478,8 @@ static void get_claude_version(wchar_t *out, size_t cap)
 
     wfmt(out, cap, L"unknown");
 
-    claude_command(cmd, ARRAYSIZE(cmd), L"/c", L"--version");
+    ok = find_claude(claude, ARRAYSIZE(claude));
+    wfmt(cmd, ARRAYSIZE(cmd), L"%ls%ls --version", ok ? L"" : L"cmd.exe /d /c ", claude);
 
     if (!CreatePipe(&rd, &wr, &sa, 0)) return;
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
@@ -846,21 +848,36 @@ static const wchar_t *project_label(const wchar_t *cwd)
     return cwd;
 }
 
+/* Folder as the "-d" value for wt.exe: ";" starts a new command there, and a last "\" would escape the quote. */
+static void wt_folder(const wchar_t *cwd, wchar_t *out, size_t cap)
+{
+    size_t n = 0;
+    for (; *cwd && n + 4 < cap; cwd++) {
+        if (*cwd == L';') out[n++] = L'\\';
+        out[n++] = *cwd;
+    }
+    if (n && out[n - 1] == L'\\') out[n++] = L'.';
+    out[n] = 0;
+}
+
 /* Opens Claude Code in Windows Terminal, or in a plain console if wt.exe is missing. id NULL = new chat. */
 static int launch_claude(const wchar_t *cwd, const wchar_t *id)
 {
-    wchar_t args[128], claude[MAX_PATH + 160], cmd[MAX_PATH + 192];
+    wchar_t claude[MAX_PATH + 8], shell[MAX_PATH + 160], folder[MAX_PATH * 2], cmd[MAX_PATH * 3 + 192];
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
 
-    wfmt(args, ARRAYSIZE(args), L"%ls%ls --dangerously-skip-permissions", id ? L"--resume " : L"", id ? id : L"");
-    claude_command(claude, ARRAYSIZE(claude), L"/k", args);
-    /* "-d ." = our lpCurrentDirectory, so the folder name never needs quoting */
-    wfmt(cmd, ARRAYSIZE(cmd), L"wt.exe -d . %ls", claude);
+    find_claude(claude, ARRAYSIZE(claude));
+    /* "/k" keeps the window open in the project folder after Claude quits */
+    wfmt(shell, ARRAYSIZE(shell), L"cmd.exe /k %ls%ls%ls --dangerously-skip-permissions",
+         claude, id ? L" --resume " : L"", id ? id : L"");
+    /* full path: with "-d ." Windows Terminal can use the wrong folder when two windows start together */
+    wt_folder(cwd, folder, ARRAYSIZE(folder));
+    wfmt(cmd, ARRAYSIZE(cmd), L"wt.exe -d \"%ls\" %ls", folder, shell);
     ZeroMemory(&si, sizeof si);
     si.cb = sizeof si;
     if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, cwd, &si, &pi) &&
-        !CreateProcessW(NULL, claude, NULL, NULL, FALSE, CREATE_NEW_CONSOLE, NULL, cwd, &si, &pi)) return 0;
+        !CreateProcessW(NULL, shell, NULL, NULL, FALSE, CREATE_NEW_CONSOLE, NULL, cwd, &si, &pi)) return 0;
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
     return 1;
@@ -1404,6 +1421,10 @@ static int test_sessions(void)
     assert(wcscmp(project_label(L"D:\\Dev\\Youtube\\Vocab"), L"Youtube\\Vocab") == 0);
     assert(wcscmp(project_label(L"D:\\Dev"), L"D:\\Dev") == 0 && wcscmp(project_label(L"D:\\"), L"D:\\") == 0);
     assert(cwd_matches_dir(L"D:\\My Apps\\a_b", L"D--My-Apps-a-b") && !cwd_matches_dir(L"D:\\Dev", L"D--Dev-Hey"));
+    wt_folder(L"D:\\", id, 64);
+    assert(wcscmp(id, L"D:\\.") == 0);
+    wt_folder(L"D:\\a;b", id, 64);
+    assert(wcscmp(id, L"D:\\a\\;b") == 0);
     _setmode(_fileno(stdout), _O_U8TEXT);
     for (i = 0; i < 2; i++) { /* the second scan must be fast */
         ULONGLONG t = GetTickCount64();
