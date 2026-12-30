@@ -52,6 +52,14 @@
 #define MN_SIZEWINDOW 0x01E2 /* undocumented: a menu window fits itself to its items */
 #endif
 
+/* undocumented messages to a menu window */
+#ifndef MN_CLOSEHIERARCHY
+#define MN_CLOSEHIERARCHY 0x01E4 /* close the submenus opened from it */
+#endif
+#ifndef MN_SELECTITEM
+#define MN_SELECTITEM 0x01E5 /* highlight the item at position wParam */
+#endif
+
 #define APP_NAME          L"Claude Usage Tray"
 #define WM_TRAY           (WM_APP + 1)
 #define WM_FETCH_DONE     (WM_APP + 2)
@@ -646,7 +654,7 @@ static void do_fetch(Usage *u)
 
 /* ------------------------------------------------------ recent sessions */
 
-#define MAX_PROJECTS     12
+#define MAX_PROJECTS     25
 #define MAX_SESSIONS     3
 #define SLOT_NEW_CHAT    MAX_SESSIONS
 #define SLOT_OPEN_FOLDER (MAX_SESSIONS + 1)
@@ -1092,6 +1100,7 @@ static void append_text(HMENU m, UINT flags, UINT_PTR id, const wchar_t *text)
 static ProjectList *g_projects;    /* what the menu shows; NULL = nothing loaded */
 static HMENU        g_recent_menu; /* "Recent sessions" submenu while the menu is open */
 static int          g_scanning;
+static wchar_t      g_filter[64];  /* search text typed while "Recent sessions" is open */
 
 static DWORD WINAPI scan_thread(LPVOID arg)
 {
@@ -1112,39 +1121,114 @@ static void start_scan(void)
     else PostMessageW(g_hwnd, WM_SCAN_DONE, 0, 0);
 }
 
-static void fill_sessions_menu(HMENU m)
+static int contains(const wchar_t *text, const wchar_t *part)
 {
-    int i, k;
+    return !*part || FindStringOrdinal(FIND_FROMSTART, text, -1, part, -1, TRUE) >= 0;
+}
+
+/* The search text is in the project name or in a chat title. */
+static int project_matches(const Project *p)
+{
+    int k;
+    if (contains(project_label(p->cwd), g_filter)) return 1;
+    for (k = 0; k < p->count; k++) if (contains(p->sessions[k].title, g_filter)) return 1;
+    return 0;
+}
+
+#define SEARCH_ROWS 2 /* search row and separator */
+
+/* Returns the number of projects added. */
+static int fill_sessions_menu(HMENU m)
+{
+    wchar_t search[ARRAYSIZE(g_filter) + 16];
+    int i, k, shown = 0;
+
+    /* A menu cannot hold an edit box, so this row shows the keys that menu_key_hook catches. */
+    wfmt(search, ARRAYSIZE(search), g_filter[0] ? L"Search: %ls|" : L"Type to search…", g_filter);
+    append_text(m, MF_STRING | MF_GRAYED, 0, search);
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    if (g_scanning) {
+        AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"Loading sessions…");
+        return 0;
+    }
     for (i = 0; g_projects && i < g_projects->count; i++) {
         const Project *p = &g_projects->items[i];
-        HMENU sub = CreatePopupMenu();
         UINT_PTR id = ID_SESSION_FIRST + (UINT_PTR)i * SESSION_SLOTS;
+        HMENU sub;
+        if (!project_matches(p)) continue;
+        sub = CreatePopupMenu();
         AppendMenuW(sub, MF_STRING, id + SLOT_OPEN_FOLDER, L"Open Folder");
         AppendMenuW(sub, MF_STRING, id + SLOT_NEW_CHAT, L"New chat");
         AppendMenuW(sub, MF_SEPARATOR, 0, NULL);
         for (k = 0; k < p->count; k++) append_text(sub, MF_STRING, id + (UINT_PTR)k, p->sessions[k].title);
         append_text(m, MF_POPUP, (UINT_PTR)sub, project_label(p->cwd));
+        shown++;
     }
-    if (i == 0) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"No recent sessions");
+    if (!shown) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, g_filter[0] ? L"No matches" : L"No recent sessions");
+    return shown;
+}
+
+/* Window of the "Recent sessions" submenu, or NULL if it is not on screen. */
+static HWND recent_menu_window(void)
+{
+    HWND w = NULL;
+    while (g_recent_menu && (w = FindWindowExW(NULL, w, L"#32768", NULL)) != NULL) {
+        if (GetWindowThreadProcessId(w, NULL) == GetCurrentThreadId() && IsWindowVisible(w) &&
+            (HMENU)SendMessageW(w, MN_GETHMENU, 0, 0) == g_recent_menu) return w;
+    }
+    return NULL;
+}
+
+/* Fills the submenu again. It can be on screen. */
+static void rebuild_recent_menu(void)
+{
+    HWND w = recent_menu_window();
+    int shown;
+    if (w) {
+        SendMessageW(w, MN_CLOSEHIERARCHY, 0, 0); /* DeleteMenu destroys the project submenus */
+        SendMessageW(w, MN_SELECTITEM, (WPARAM)-1, 0);
+    }
+    while (DeleteMenu(g_recent_menu, 0, MF_BYPOSITION)) ;
+    shown = fill_sessions_menu(g_recent_menu);
+    if (!w) return;
+    /* Windows does not resize an open menu by itself. */
+    SendMessageW(w, MN_SIZEWINDOW, 0, 0);
+    InvalidateRect(w, NULL, TRUE);
+    if (g_filter[0] && shown) SendMessageW(w, MN_SELECTITEM, SEARCH_ROWS, 0); /* Enter opens the first match */
 }
 
 /* Runs on the UI thread, also while the menu is open. */
 static void scan_done(ProjectList *list)
 {
-    HWND w = NULL;
     g_scanning = 0;
     free(g_projects);
     g_projects = list;
-    if (!g_recent_menu) return;
-    DeleteMenu(g_recent_menu, 0, MF_BYPOSITION); /* "Loading sessions…" */
-    fill_sessions_menu(g_recent_menu);
-    /* If the submenu is already on screen, Windows does not resize it by itself. */
-    while ((w = FindWindowExW(NULL, w, L"#32768", NULL)) != NULL) {
-        if (GetWindowThreadProcessId(w, NULL) != GetCurrentThreadId() ||
-            (HMENU)SendMessageW(w, MN_GETHMENU, 0, 0) != g_recent_menu) continue;
-        SendMessageW(w, MN_SIZEWINDOW, 0, 0);
-        InvalidateRect(w, NULL, TRUE);
+    if (g_recent_menu) rebuild_recent_menu();
+}
+
+/* Sees every message of the open menu. Typed text goes to the search row. */
+static LRESULT CALLBACK menu_key_hook(int code, WPARAM wp, LPARAM lp)
+{
+    const MSG *msg = (const MSG *)lp;
+    size_t n = wcslen(g_filter);
+    if (code == MSGF_MENU && (msg->message == WM_CHAR || (msg->message == WM_KEYDOWN && msg->wParam == VK_ESCAPE)) &&
+        recent_menu_window()) {
+        wchar_t c = (wchar_t)msg->wParam;
+        if (msg->message == WM_KEYDOWN) { /* Esc clears the search first, then closes the menu */
+            if (!n) return CallNextHookEx(NULL, code, wp, lp);
+            g_filter[0] = 0;
+        } else if (c == L'\b' && n) {
+            g_filter[n - 1] = 0;
+        } else if (c >= L' ' && c != 0x7F && n + 1 < ARRAYSIZE(g_filter) && (n || c != L' ')) {
+            g_filter[n] = c;
+            g_filter[n + 1] = 0;
+        } else {
+            return 1;
+        }
+        rebuild_recent_menu();
+        return 1;
     }
+    return CallNextHookEx(NULL, code, wp, lp);
 }
 
 static void open_session(int index)
@@ -1164,10 +1248,12 @@ static void show_menu(void)
 {
     HMENU m = CreatePopupMenu();
     POINT pt;
+    HHOOK hook;
 
+    g_filter[0] = 0;
     g_recent_menu = CreatePopupMenu();
-    AppendMenuW(g_recent_menu, MF_STRING | MF_GRAYED, 0, L"Loading sessions…");
     start_scan();
+    fill_sessions_menu(g_recent_menu); /* shows "Loading sessions…" until the scan is done */
 
     AppendMenuW(m, MF_POPUP, (UINT_PTR)g_recent_menu, L"Recent sessions");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
@@ -1177,7 +1263,9 @@ static void show_menu(void)
 
     GetCursorPos(&pt);
     SetForegroundWindow(g_hwnd);
+    hook = SetWindowsHookExW(WH_MSGFILTER, menu_key_hook, NULL, GetCurrentThreadId());
     TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, g_hwnd, NULL);
+    if (hook) UnhookWindowsHookEx(hook);
     PostMessageW(g_hwnd, WM_NULL, 0, 0);
     g_recent_menu = NULL;
     DestroyMenu(m);

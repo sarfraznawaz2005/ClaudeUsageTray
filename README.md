@@ -24,11 +24,13 @@ Click the icon for **Recent sessions**, **Refresh now**, **Settings…** and **E
 
 ## Recent sessions
 
-This menu shows the 12 projects you used last in Claude Code. Each project has a submenu:
+This menu shows the 25 projects you used last in Claude Code. Each project has a submenu:
 
 - **Open Folder**: open the project folder in Explorer
 - **New chat**: start a new chat in that folder
 - its 3 newest chats: click one to resume it
+
+To search, open the menu and type. The list shows only projects with that text in the project name or in one of the chat titles shown. Press Enter to open the first match, or Esc to clear the search.
 
 Chats open in Windows Terminal, or in a plain console if Windows Terminal is not installed. When you quit Claude, the window stays open in the project folder.
 
